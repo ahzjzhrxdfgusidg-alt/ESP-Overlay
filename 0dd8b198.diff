@@ -1,0 +1,300 @@
+From 0dd8b198a0f6a3e1c139558707bf10981fa88695 Mon Sep 17 00:00:00 2001
+From: Gaurang Tandon <gaurangtandonchromium@gmail.com>
+Date: Tue, 31 Mar 2026 23:20:46 -0700
+Subject: [PATCH] Fix crash on button click inside an iframe inside a closed shadow root
+
+The previous implementation ran JavaScript code to get the owner frame
+element ID for the given Chromedriver frame ID. The JavaScript code
+is unable to pierce closed shadow roots, resulting in a crash.
+
+The new implementation constructs the f.X.d.Y.e.Z ID to retrieve the
+owner frame element ID, enabling support for closed shadow roots.
+
+Bug: 469831357
+Change-Id: I791c427f8d06804805e50aee52b575e3959576d8
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/src/+/7594919
+Reviewed-by: Alex N. Jose <alexnj@chromium.org>
+Reviewed-by: Alex Rudenko <alexrudenko@chromium.org>
+Commit-Queue: Alex Rudenko <alexrudenko@chromium.org>
+Cr-Commit-Position: refs/heads/main@{#1608305}
+---
+
+diff --git a/AUTHORS b/AUTHORS
+index 9d13e2aa..700ad1f4 100644
+--- a/AUTHORS
++++ b/AUTHORS
+@@ -506,6 +506,7 @@
+ Gao Chun <gaochun.dev@gmail.com>
+ Gao Sheng <gaosheng08@meituan.com>
+ Gao Yu <wanggao@tencent.com>
++Gaurang Tandon <gaurangtandonchromium@gmail.com>
+ Gaurav Dhol <gaurav.dhol@einfochips.com>
+ Gautham Banasandra <gautham.bangalore@gmail.com>
+ George Adams <geoada@amazon.com>
+diff --git a/chrome/test/chromedriver/chrome/stub_web_view.cc b/chrome/test/chromedriver/chrome/stub_web_view.cc
+index 7054d78..ec1f1ac 100644
+--- a/chrome/test/chromedriver/chrome/stub_web_view.cc
++++ b/chrome/test/chromedriver/chrome/stub_web_view.cc
+@@ -300,6 +300,12 @@
+   return Status(kOk);
+ }
+ 
++Status StubWebView::GetFrameOwnerElementId(const std::string& frame_id,
++                                           const std::string& parent_frame_id,
++                                           std::string* element_id) {
++  return Status(kOk);
++}
++
+ bool StubWebView::IsDetached() const {
+   return false;
+ }
+diff --git a/chrome/test/chromedriver/chrome/stub_web_view.h b/chrome/test/chromedriver/chrome/stub_web_view.h
+index fa5fcb9..d2dbac82 100644
+--- a/chrome/test/chromedriver/chrome/stub_web_view.h
++++ b/chrome/test/chromedriver/chrome/stub_web_view.h
+@@ -134,6 +134,9 @@
+   Status GetBackendNodeIdByElement(const std::string& frame,
+                                    const base::Value& element,
+                                    int* node_id) override;
++  Status GetFrameOwnerElementId(const std::string& frame_id,
++                                const std::string& parent_frame_id,
++                                std::string* element_id) override;
+   bool IsDetached() const override;
+   Status CallFunctionWithTimeout(const std::string& frame,
+                                  const std::string& function,
+diff --git a/chrome/test/chromedriver/chrome/web_view.h b/chrome/test/chromedriver/chrome/web_view.h
+index 5e78613..5bc0c33f 100644
+--- a/chrome/test/chromedriver/chrome/web_view.h
++++ b/chrome/test/chromedriver/chrome/web_view.h
+@@ -307,6 +307,12 @@
+                                            const base::Value& element,
+                                            int* backend_node_id) = 0;
+ 
++  // Gets the element ID of the iframe that owns the frame (with the given
++  // frame_id)
++  virtual Status GetFrameOwnerElementId(const std::string& frame_id,
++                                        const std::string& parent_frame_id,
++                                        std::string* element_id) = 0;
++
+   virtual bool IsDetached() const = 0;
+ 
+   // Calls a JavaScript function in a specified frame with the given args and
+diff --git a/chrome/test/chromedriver/chrome/web_view_impl.cc b/chrome/test/chromedriver/chrome/web_view_impl.cc
+index c0fae0b..cae339b 100644
+--- a/chrome/test/chromedriver/chrome/web_view_impl.cc
++++ b/chrome/test/chromedriver/chrome/web_view_impl.cc
+@@ -1879,6 +1879,52 @@
+   return status;
+ }
+ 
++Status WebViewImpl::GetFrameOwnerElementId(const std::string& frame_id,
++                                           const std::string& parent_frame_id,
++                                           std::string* element_id) {
++  // Collect the three parts needed to construct the f.X.d.X.e.X element id
++  // 1. Get the effective parent_frame_id
++  std::string effective_parent_frame_id =
++      parent_frame_id.empty() ? id_ : parent_frame_id;
++
++  WebView* target = GetTargetForFrame(effective_parent_frame_id);
++  if (target != nullptr && target != this) {
++    if (target->IsDetached())
++      return Status(kTargetDetached);
++    return target->GetFrameOwnerElementId(frame_id, parent_frame_id,
++                                          element_id);
++  }
++
++  // 2. Get the loader_id
++  std::string loader_id;
++  Timeout local_timeout(base::TimeDelta::Max());
++  Status status =
++      GetLoaderId(effective_parent_frame_id, local_timeout, loader_id);
++  if (status.IsError()) {
++    return status;
++  }
++  // 3. Get the backend_node_id
++  base::DictValue params;
++  params.Set("frameId", frame_id);
++  base::DictValue result;
++  status =
++      client_->SendCommandAndGetResult("DOM.getFrameOwner", params, &result);
++  if (status.IsError()) {
++    return status;
++  }
++  std::optional<int> maybe_backend_node_id = result.FindInt("backendNodeId");
++  if (!maybe_backend_node_id.has_value()) {
++    return Status(kUnknownError,
++                  "DOM.getFrameOwner did not return backendNodeId");
++  }
++  int backend_node_id = maybe_backend_node_id.value();
++
++  *element_id =
++      base::StringPrintf("f.%s.d.%s.e.%d", effective_parent_frame_id.c_str(),
++                         loader_id.c_str(), backend_node_id);
++  return Status(kOk);
++}
++
+ Status WebViewImpl::SetFileInputFiles(const std::string& frame,
+                                       const base::Value& element,
+                                       const std::vector<base::FilePath>& files,
+diff --git a/chrome/test/chromedriver/chrome/web_view_impl.h b/chrome/test/chromedriver/chrome/web_view_impl.h
+index 7485c43..4bc1b5b2 100644
+--- a/chrome/test/chromedriver/chrome/web_view_impl.h
++++ b/chrome/test/chromedriver/chrome/web_view_impl.h
+@@ -207,6 +207,9 @@
+   Status GetBackendNodeIdByElement(const std::string& frame,
+                                    const base::Value& element,
+                                    int* backend_node_id) override;
++  Status GetFrameOwnerElementId(const std::string& frame_id,
++                                const std::string& parent_frame_id,
++                                std::string* element_id) override;
+   bool IsNonBlocking() const override;
+   Status GetFedCmTracker(FedCmTracker** out_tracker) override;
+   FrameTracker* GetFrameTracker() const override;
+diff --git a/chrome/test/chromedriver/element_util.cc b/chrome/test/chromedriver/element_util.cc
+index 5f65986c..6de7c37 100644
+--- a/chrome/test/chromedriver/element_util.cc
++++ b/chrome/test/chromedriver/element_util.cc
+@@ -31,26 +31,6 @@
+ const char kElementKey[] = "ELEMENT";
+ const char kElementKeyW3C[] = "element-6066-11e4-a52e-4f735466cecf";
+ const char kShadowRootKey[] = "shadow-6066-11e4-a52e-4f735466cecf";
+-const char kFindSubFrameScript[] =
+-    "function findSubFrame(frame_id) {"
+-    " const findSubFrameDeep = function(nodes, id) {"
+-    "   let r = null;"
+-    "   for (let i = 0, el; (el = nodes[i]) && !r; ++i) {"
+-    "     if ((el.tagName === 'IFRAME') "
+-    "       && el.getAttribute('cd_frame_id_') === id) {"
+-    "       r = el;"
+-    "     } else if (el.shadowRoot) {"
+-    "       r = findSubFrameDeep(el.shadowRoot.querySelectorAll('*'), id);"
+-    "     }"
+-    "   }"
+-    "   return r;"
+-    " };"
+-    " const xpath = \"//*[@cd_frame_id_ ='\" + frame_id + \"']\";"
+-    " const r = document.evaluate(xpath, document, null,"
+-    "      XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;"
+-    " return r || findSubFrameDeep(document.querySelectorAll('*'), "
+-    "frame_id);"
+-    "}";
+ 
+ bool ParseFromValue(base::Value* value, WebPoint* point) {
+   if (!value->is_dict())
+@@ -859,20 +839,11 @@
+   auto end = std::ranges::find(frames, web_view->GetId(), &FrameInfo::frame_id);
+   for (auto it = frames.begin(); it != end; ++it) {
+     const FrameInfo& frame = *it;
+-    base::ListValue args;
+-    args.Append(frame.chromedriver_frame_id.c_str());
+-    std::unique_ptr<base::Value> result;
+-    status = web_view->CallFunction(frame.parent_frame_id, kFindSubFrameScript,
+-                                    args, &result);
++    std::string frame_element_id;
++    status = web_view->GetFrameOwnerElementId(
++        frame.frame_id, frame.parent_frame_id, &frame_element_id);
+     if (status.IsError())
+       return status;
+-    if (!result->is_dict())
+-      return Status(kUnknownError, "no element reference returned by script");
+-    std::string* maybe_frame_element_id =
+-        result->GetDict().FindString(GetElementKey(session->w3c_compliant));
+-    if (!maybe_frame_element_id)
+-      return Status(kUnknownError, "failed to locate a sub frame");
+-    std::string frame_element_id = *maybe_frame_element_id;
+ 
+     // Modify |region_offset| by the frame's border.
+     int border_left = -1;
+@@ -906,20 +877,11 @@
+     return status;
+ 
+   for (const FrameInfo& frame : base::Reversed(session->frames)) {
+-    base::ListValue args;
+-    args.Append(frame.chromedriver_frame_id.c_str());
+-    std::unique_ptr<base::Value> result;
+-    status = web_view->CallFunction(frame.parent_frame_id, kFindSubFrameScript,
+-                                    args, &result);
++    std::string frame_element_id;
++    status = web_view->GetFrameOwnerElementId(
++        frame.frame_id, frame.parent_frame_id, &frame_element_id);
+     if (status.IsError())
+       return status;
+-    if (!result->is_dict())
+-      return Status(kUnknownError, "no element reference returned by script");
+-    std::string* maybe_frame_element_id =
+-        result->GetDict().FindString(GetElementKey(session->w3c_compliant));
+-    if (!maybe_frame_element_id)
+-      return Status(kUnknownError, "failed to locate a sub frame");
+-    std::string frame_element_id = *maybe_frame_element_id;
+ 
+     // Modify |center_location| by the frame's border.
+     int border_left = -1;
+diff --git a/chrome/test/chromedriver/test/run_py_tests.py b/chrome/test/chromedriver/test/run_py_tests.py
+index 46b98326..5ce5f4d2 100755
+--- a/chrome/test/chromedriver/test/run_py_tests.py
++++ b/chrome/test/chromedriver/test/run_py_tests.py
+@@ -4124,16 +4124,15 @@
+         True,
+         self._driver.capabilities['fedcm:accounts'])
+ 
+-  def testCanClickInIframesInShadow(self):
+-    """Test that you can interact with a iframe within a shadow element.
+-       See https://bugs.chromium.org/p/chromedriver/issues/detail?id=3445
+-    """
++  def _test_click_in_shadow_iframe(self, closed):
+     self._driver.SetTimeouts({'implicit': 2000})
+-    self._driver.Load(self.GetHttpUrlForFile(
+-        '/chromedriver/shadow_iframe.html'))
+-    frame = self._driver.ExecuteScript(
+-      '''return document.querySelector("#shadow")
+-          .shadowRoot.querySelector("iframe")''')
++    url = self.GetHttpUrlForFile('/chromedriver/shadow_iframe.html')
++    if closed:
++      url += '?closed=true'
++    self._driver.Load(url)
++    shadow_host = self._driver.FindElement('css selector', '#shadow')
++    shadow_root = shadow_host.GetElementShadowRoot()
++    frame = shadow_root.FindElement('css selector', 'iframe')
+     self._driver.SwitchToFrame(frame)
+     message = self._driver.FindElement('css selector', '#message')
+     self.assertTrue('clicked' not in message.GetText())
+@@ -4142,6 +4141,19 @@
+     message = self._driver.FindElement('css selector', '#message.result')
+     self.assertTrue('clicked' in message.GetText())
+ 
++  def testCanClickInIframesInShadowClosed(self):
++    """
++    Test that you can interact with a iframe within a closed shadow root.
++    https://issues.chromium.org/issues/469831357
++    """
++    self._test_click_in_shadow_iframe(closed=True)
++
++  def testCanClickInIframesInShadowOpen(self):
++    """Test that you can interact with a iframe within a open shadow root.
++       See https://bugs.chromium.org/p/chromedriver/issues/detail?id=3445
++    """
++    self._test_click_in_shadow_iframe(closed=False)
++
+   def testCanClickInIframesInShadowScrolled(self):
+     """Test that you can interact with a scrolled iframe
+        within a scrolled shadow element.
+diff --git a/chrome/test/data/chromedriver/shadow_iframe.html b/chrome/test/data/chromedriver/shadow_iframe.html
+index 3fc62c2..56b57b8 100644
+--- a/chrome/test/data/chromedriver/shadow_iframe.html
++++ b/chrome/test/data/chromedriver/shadow_iframe.html
+@@ -14,8 +14,13 @@
+             parent.appendChild(iframe);
+         }
+         function load() {
+-            const shadow = document.getElementById('shadow').attachShadow({ mode: 'open' });
+-            const shadow_scroll = document.getElementById('shadow_scroll').attachShadow({ mode: 'open' });
++            let mode = 'open';
++            const urlParams = new URLSearchParams(window.location.search);
++            if (urlParams.get('closed') === 'true') {
++              mode = 'closed';
++            }
++            const shadow = document.getElementById('shadow').attachShadow({ mode });
++            const shadow_scroll = document.getElementById('shadow_scroll').attachShadow({ mode });
+             const light_scroll = document.getElementById('light_scroll');
+             const light = document.getElementById('light');
+             addIframe(shadow, false);
